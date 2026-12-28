@@ -9,7 +9,7 @@
 
 <p align="center">
   <b>Latest Update</b><br>
-  Today - Last Acc Bye Bye </3
+  12/28/2026 - Last Acc Bye Bye
 </p>
 
 <p align="center">
