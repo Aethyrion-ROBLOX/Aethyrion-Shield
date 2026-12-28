@@ -9,7 +9,7 @@
 
 <p align="center">
   <b>Latest Update</b><br>
-  Today - Last Acc Bye Bye :(
+  Today - Last Acc Bye Bye </3
 </p>
 
 <p align="center">
