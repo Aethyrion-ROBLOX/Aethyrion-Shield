@@ -15,7 +15,6 @@ here than cryptographic strength, since the real goal is to keep a quick
 static read of the file from showing the literal string/key text.
 """
 
-from typing import Optional
 
 DECODER_NAME = "__sdec"
 

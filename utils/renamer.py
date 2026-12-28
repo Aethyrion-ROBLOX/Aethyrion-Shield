@@ -28,8 +28,143 @@ from typing import List, Optional, Set
 
 from .lexer import Token
 from .namegen import NameGenerator
+from .blocks import DepthTracker
 
 PROTECTED_NAMES = {"self"}
+
+# Binary operators and the operand/suffix tokens used by _rhs_end() to
+# walk a `local`/assignment right-hand side to its end. See _rhs_end.
+_RHS_BINOPS = {"+", "-", "*", "/", "//", "%", "^", "..",
+               "==", "~=", "<", ">", "<=", ">=",
+               "&", "|", "~", "<<", ">>"}
+_RHS_UNARY_PREFIX_OPS = {"-", "#", "~"}
+_RHS_SUFFIX_OPEN = {"(", "[", "{"}
+
+
+def _skip_function_literal(toks: List[Token], i: int, n: int) -> int:
+    """`toks[i]` is a `function` keyword starting a function *expression*.
+    Return the index just past its matching `end`."""
+    tr = DepthTracker()
+    started = False
+    while i < n:
+        tr.feed(toks[i])
+        i += 1
+        if tr.depth > 0:
+            started = True
+        elif started:
+            return i
+    return n
+
+
+def _rhs_end(toks: List[Token], pos: int, n: int) -> int:
+    """Given `pos` = the index just after the `=` of a `local`/assignment,
+    return the index of the first token that is NOT part of the right-hand
+    side expression list.
+
+    Why this exists: the renamer's token stream has no NEWLINE tokens, so
+    there is no separator marking where a statement ends. To rename a
+    `local a = <rhs>` correctly, the new name `a` must NOT be in scope
+    while `<rhs>` is renamed (Lua evaluates the RHS in the *enclosing*
+    scope -- `local x = x + 1` reads the OUTER x). So we must know where
+    `<rhs>` ends in order to defer declaring `a` until after it. This is a
+    small expression-list scanner: it alternates between expecting an
+    operand and expecting an operator, tracks bracket depth, and skips
+    function literals whole. It stops at the first token at base depth
+    that can't continue the expression list (a `;`, a statement keyword,
+    a closing bracket/`end`, `=`, etc.)."""
+    depth = 0
+    state = "operand"   # 'operand' = expecting a value; 'operator' = have one
+    # Number of Luau `if`-expressions we've entered. Inside one, the
+    # keywords `then`/`elseif`/`else` are internal separators between its
+    # sub-expressions, NOT the end of the initializer. An if-expression has
+    # no closing token, so this only ever increments -- the normal
+    # end-of-RHS terminators (';', a statement-only keyword, an unmatched
+    # ')'/'end', '=', or a second operand with no operator) still stop the
+    # scan at the true statement boundary.
+    if_depth = 0
+    i = pos
+    while i < n:
+        t = toks[i]
+        v = t.value
+        ty = t.type
+        if depth > 0:
+            if v in _RHS_SUFFIX_OPEN:
+                depth += 1
+            elif v in (")", "]", "}"):
+                depth -= 1
+                if depth == 0:
+                    state = "operator"
+            i += 1
+            continue
+        if state == "operand":
+            if v in _RHS_UNARY_PREFIX_OPS or (ty == "KEYWORD" and v == "not"):
+                i += 1
+                continue  # unary prefix: still expecting the operand
+            if ty in ("NUMBER", "STRING") or v == "...":
+                state = "operator"
+                i += 1
+                continue
+            if ty == "KEYWORD":
+                if v == "function":
+                    i = _skip_function_literal(toks, i, n)
+                    state = "operator"
+                    continue
+                if v == "if":
+                    # Start of a Luau if-expression (valid only where a
+                    # value is expected -- which is exactly operand state;
+                    # a plain-Lua `if` statement never appears here). Stay
+                    # in operand state to scan its condition next.
+                    if_depth += 1
+                    i += 1
+                    continue
+                if v in ("nil", "true", "false"):
+                    state = "operator"
+                    i += 1
+                    continue
+                return i  # any other keyword can't start an operand -> RHS over
+            if ty == "NAME":
+                state = "operator"
+                i += 1
+                continue
+            if v in _RHS_SUFFIX_OPEN:
+                depth += 1
+                i += 1
+                continue
+            return i  # unexpected token where an operand was due -> RHS over
+        else:  # state == "operator": have a value, look for what extends it
+            if ty == "KEYWORD" and v in ("then", "elseif", "else") and if_depth > 0:
+                # An if-expression separator: the next sub-expression (a
+                # branch value, or an elseif condition) follows.
+                state = "operand"
+                i += 1
+                continue
+            if v in _RHS_BINOPS:
+                state = "operand"
+                i += 1
+                continue
+            if ty == "KEYWORD" and v in ("and", "or"):
+                state = "operand"
+                i += 1
+                continue
+            if v == ",":
+                state = "operand"
+                i += 1
+                continue
+            if v in (".", ":"):
+                i += 1
+                if i < n and toks[i].type == "NAME":
+                    i += 1
+                state = "operator"
+                continue
+            if v in _RHS_SUFFIX_OPEN:   # call / index / table-call suffix
+                depth += 1
+                i += 1
+                continue
+            if ty == "STRING":          # string-call suffix: f"..."
+                i += 1
+                continue
+            return i  # ';', statement keyword, ')', 'end', '=', ... -> RHS over
+    return n
 
 
 def _prescan_global_declarations(sig_tokens: List[Token]) -> "OrderedDict[str, bool]":
@@ -100,8 +235,17 @@ def _prescan_global_declarations(sig_tokens: List[Token]) -> "OrderedDict[str, b
             prev_tok = sig_tokens[i - 1] if i > 0 else None
             if prev_tok and (
                 (prev_tok.type == "KEYWORD" and prev_tok.value in ("local", "for"))
-                or prev_tok.value in (".", ":")
+                or prev_tok.value in (".", ":", ",")
             ):
+                # Skip a NAME that merely continues a comma list. A genuine
+                # bare-global list (`a, b = 1, 2`) is fully recorded by the
+                # chain scan that starts at its FIRST name, so continuations
+                # never need their own scan -- whereas starting one here is
+                # exactly the bug that made the 2nd+ name of a `local a, b =`
+                # / `for a, b in` list (whose introducing keyword is two or
+                # more tokens back, not immediately before this name) get
+                # mis-recorded as a global and renamed everywhere, including
+                # references the matching definition didn't rename.
                 i += 1
                 continue
             # Try to parse NAME (',' NAME)* '=' starting here, entirely
@@ -166,10 +310,8 @@ def rename_identifiers(sig_tokens: List[Token], rng: random.Random,
 
     result = RenameResult()
     scopes: List[dict] = [{}]  # scopes[0] = file-level ("global") scope
-    # which scope-dict entries are *function* definitions (for reporting
-    # only -- renaming mechanics are identical to variables once declared)
-    function_bindings: Set[int] = set()  # id(dict) ... not usable as key by value
-    # simpler: track declared-as-function names per declare() call instead
+    # Names declared as functions (for reporting only -- the renaming
+    # mechanics are identical to variables once a name is declared).
     func_declared_names: Set[str] = set()
 
     pending_do = 0
@@ -227,9 +369,27 @@ def rename_identifiers(sig_tokens: List[Token], rng: random.Random,
     _OPEN_TO_CLOSE = {"(": ")", "[": "]", "{": "}"}
     _CLOSERS = {")", "]", "}"}
 
+    # Deferred declarations for `local <names> = <rhs>`: the new names must
+    # not be in scope while <rhs> is renamed (Lua evaluates the RHS in the
+    # enclosing scope). We rename the RHS first, then commit the LHS names
+    # when the loop reaches the end of the RHS. A stack handles nesting
+    # (a `local` inside a function literal that is itself a local's RHS);
+    # each entry's names are declared into whatever scope is current at the
+    # moment the RHS ends, which is exactly the scope they belong to.
+    pending_locals: List = []  # list of (lhs:[(idx,name)], rhs_end:int)
+
+    def _commit_pending(upto: int) -> None:
+        while pending_locals and upto >= pending_locals[-1][1]:
+            lhs, _end = pending_locals.pop()
+            for idx, name in lhs:
+                nn = declare(name)
+                if nn:
+                    sig_tokens[idx].value = nn
+
     n = len(sig_tokens)
     i = 0
     while i < n:
+        _commit_pending(i)
         tok = sig_tokens[i]
         prev_tok = sig_tokens[i - 1] if i > 0 else None
         next_tok = sig_tokens[i + 1] if i + 1 < n else None
@@ -308,7 +468,6 @@ def rename_identifiers(sig_tokens: List[Token], rng: random.Random,
                 if k < n and sig_tokens[k].value == "(":
                     k += 1
                     depth = 1
-                    start = k
                     while k < n and depth > 0:
                         v = sig_tokens[k].value
                         if v == "(":
@@ -388,24 +547,48 @@ def rename_identifiers(sig_tokens: List[Token], rng: random.Random,
                     i = k
                     continue
                 else:
+                    # Collect the LHS names WITHOUT declaring them yet, and
+                    # skip any `: type` annotations, up to the `=` (or the
+                    # end of the name list if there's no initializer).
+                    lhs = []  # [(token_index, old_name)]
                     j = i + 1
                     while j < n and sig_tokens[j].type == "NAME":
-                        nn = declare(sig_tokens[j].value)
-                        if nn:
-                            sig_tokens[j].value = nn
+                        lhs.append((j, sig_tokens[j].value))
                         j += 1
                         if j < n and sig_tokens[j].value == ":":
                             j += 1
-                            while (
-                                j < n
-                                and sig_tokens[j].value not in (",", "=")
-                                and sig_tokens[j].type != "KEYWORD"
-                            ):
+                            depth_t = 0
+                            while j < n:
+                                vv = sig_tokens[j].value
+                                if vv in ("(", "[", "{", "<"):
+                                    depth_t += 1
+                                elif vv in (")", "]", "}", ">"):
+                                    if depth_t == 0:
+                                        break
+                                    depth_t -= 1
+                                elif depth_t == 0 and (
+                                    vv in (",", "=")
+                                    or sig_tokens[j].type == "KEYWORD"
+                                ):
+                                    break
                                 j += 1
                         if j < n and sig_tokens[j].value == ",":
                             j += 1
                             continue
                         break
+                    if j < n and sig_tokens[j].value == "=":
+                        # Defer: rename the RHS first (LHS not yet in scope),
+                        # commit the LHS names once the loop passes the RHS.
+                        end = _rhs_end(sig_tokens, j + 1, n)
+                        pending_locals.append((lhs, end))
+                        i = j + 1
+                        continue
+                    # No initializer (`local x`, `local a, b`): the new
+                    # names take effect immediately; declaring now is safe.
+                    for idx, name in lhs:
+                        nn = declare(name)
+                        if nn:
+                            sig_tokens[idx].value = nn
                     i = j
                     continue
 
@@ -447,4 +630,5 @@ def rename_identifiers(sig_tokens: List[Token], rng: random.Random,
 
         i += 1
 
+    _commit_pending(n)  # flush any RHS that ran to end-of-stream
     return result

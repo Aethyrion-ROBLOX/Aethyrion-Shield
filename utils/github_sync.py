@@ -244,6 +244,11 @@ def _api_request(url: str, token: str, method: str, body: Optional[dict] = None)
         return exc.code, {"message": msg}
     except urllib.error.URLError as exc:
         raise GithubPushError(f"Network error reaching the GitHub API: {exc.reason}")
+    except TimeoutError:
+        # A socket timeout is a TimeoutError (not a URLError) on modern
+        # Python, so it must be caught separately or it would escape as an
+        # unhandled crash instead of a clean, reported push failure.
+        raise GithubPushError("Timed out reaching the GitHub API (20s). Check your connection and try again.")
 
 
 def _url_encode_repo_path(repo_path: str) -> str:
@@ -269,7 +274,10 @@ def push_file(config: GithubConfig, repo: str, repo_path: str, content: str,
     owner, _, name = repo.partition("/")
     encoded_path = _url_encode_repo_path(repo_path)
     base_url = f"{GITHUB_API}/repos/{owner}/{name}/contents/{encoded_path}"
-    query_url = f"{base_url}?ref={config.branch}"
+    # URL-encode the branch for the query string too (a branch like
+    # "feature/x" keeps its '/', but spaces or '&'/'#' are encoded) so a
+    # valid-but-unusual branch name can't corrupt the request URL.
+    query_url = f"{base_url}?ref={urllib.parse.quote(config.branch, safe='/')}"
 
     if dry_run:
         status, body = _api_request(query_url, config.token, "GET")

@@ -98,7 +98,7 @@ def main(argv=None) -> int:
     parser.add_argument("--dead-code", type=int, default=2, metavar="N", help="Dead-code blocks injected per block (default 2; 0 disables)")
     parser.add_argument("--no-flatten", action="store_true", help="Don't flatten control flow into a state machine")
     parser.add_argument("--no-closures", action="store_true", help="Don't route file-level functions through a dispatch table")
-    parser.add_argument("--no-minify", action="store_true", help="Keep original line breaks/spacing between statements")
+    parser.add_argument("--no-minify", action="store_true", help="Keep line breaks and re-indent by nesting (readable, not compact)")
     parser.add_argument("--no-banner", action="store_true", help="Don't add the protection banner comment")
     parser.add_argument(
         "--one-line", action="store_true",
@@ -201,17 +201,20 @@ def main(argv=None) -> int:
         if not args.quiet:
             print(f"Roblox file: obfuscated {rbx_report.scripts_obfuscated} of "
                   f"{rbx_report.scripts_found} embedded script(s) "
-                  f"({rbx_report.scripts_skipped_empty} empty skipped); Luau mode "
+                  f"({rbx_report.scripts_skipped_empty} empty skipped, "
+                  f"{rbx_report.scripts_failed} failed); Luau mode "
                   f"forced on for embedded scripts.")
             for item in rbx_report.per_script:
                 if item.get("ok"):
                     print(f"      script #{item['index']}: "
                           f"{item['input_bytes']} -> {item['output_bytes']} bytes")
-            for err in rbx_report.errors:
-                print(f"      [warn] {err}")
-            print()
-        log.info("roblox report: %s obfuscated / %s found, errors=%s",
-                 rbx_report.scripts_obfuscated, rbx_report.scripts_found, rbx_report.errors)
+        # Failures are surfaced ALWAYS (even with --quiet) and on stderr, so a
+        # partial result is never mistaken for a clean success.
+        for err in rbx_report.errors:
+            print(f"      [FAILED] {err}", file=sys.stderr)
+        log.info("roblox report: %s obfuscated / %s found / %s failed, errors=%s",
+                 rbx_report.scripts_obfuscated, rbx_report.scripts_found,
+                 rbx_report.scripts_failed, rbx_report.errors)
     else:
         try:
             source = raw_bytes.decode("utf-8")
@@ -233,6 +236,19 @@ def main(argv=None) -> int:
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(result, encoding="utf-8")
+
+    # A Roblox run where one or more embedded scripts failed to obfuscate is
+    # NOT a success: the output file still holds those scripts' original
+    # source. Say so plainly, skip any GitHub push, and exit non-zero.
+    if is_roblox and not rbx_report.ok:
+        print(f"\nFinished WITH FAILURES: {input_path} -> {output_path}", file=sys.stderr)
+        print(f"  {rbx_report.scripts_failed} embedded script(s) were left "
+              f"UNOBFUSCATED (see [FAILED] above); the rest were written.",
+              file=sys.stderr)
+        if args.github:
+            print("  Skipping GitHub push because of the failures above.",
+                  file=sys.stderr)
+        return 2
 
     if not args.quiet and not is_roblox:
         print(report.render())

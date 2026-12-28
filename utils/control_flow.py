@@ -120,6 +120,24 @@ def _flatten_body(body_tokens: List[Token], rng: random.Random,
         as_decl = _parse_local_decl(chunk)
         if as_decl is not None:
             names, init_tokens = as_decl
+            # Hoisting pulls `local x = <init>` apart into a declaration
+            # (above the loop) and an assignment `x = <init>` (in place).
+            # That is unsafe if <init> refers to one of the names THIS
+            # statement declares: in real Lua those names aren't in scope
+            # for their own initializer, so such a reference means the
+            # OUTER same-named variable (`local y = y + 1`, or a swap
+            # `local a, b = b, a`). After hoisting, the now-pre-declared
+            # (and still nil) name shadows that outer binding, changing the
+            # result. renamer.py makes names unique so this never arises on
+            # the default path; it only can with --no-rename-vars. Leave
+            # such a body unflattened (it still gets every other pass).
+            if init_tokens is not None:
+                _decl_set = set(names)
+                for _k, _tk in enumerate(init_tokens):
+                    if _tk.type == "NAME" and _tk.value in _decl_set:
+                        _prev = init_tokens[_k - 1] if _k > 0 else None
+                        if not (_prev and _prev.value in (".", ":")):
+                            return None, 0
             hoisted_names.extend(names)
             if init_tokens is None:
                 rewritten_chunks.append([])  # declaration only; nothing left to do here

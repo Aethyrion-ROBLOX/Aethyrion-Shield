@@ -45,9 +45,9 @@ on its own merits:
     control_flow.py, not here.
 """
 
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 
-from .lexer import Token, tokenize, _LONG_OPEN_RE, _skip_balanced_hole, skip_escape
+from .lexer import Token, tokenize, _skip_balanced_hole, skip_escape
 from .blocks import DepthTracker
 
 
@@ -589,8 +589,30 @@ _EXPR_START_PREV_VALUES = {
 _EXPR_START_PREV_KEYWORDS = {"return", "and", "or", "not", "in"}
 
 
+def _prev_real_significant(tokens: List[Token], real_idx: int) -> Token:
+    """The nearest token before `real_idx` that carries meaning for the
+    grammar -- skipping SPACE, NEWLINE and COMMENT alike. Unlike
+    _prev_real_nonspace (which keeps NEWLINE, because a newline is a
+    statement-boundary signal), this is for deciding whether an `if` sits
+    in EXPRESSION position: Lua places no weight on a newline inside an
+    expression, so `local x =\\n  if ...` must see the `=`, not the
+    newline. Returns a start-of-file NEWLINE sentinel when nothing real
+    precedes."""
+    j = real_idx - 1
+    while j >= 0 and tokens[j].type in ("SPACE", "NEWLINE", "COMMENT"):
+        j -= 1
+    if j < 0:
+        return Token("NEWLINE", "\n")
+    return tokens[j]
+
+
 def _prev_signals_expr_start(tokens: List[Token], real_idx: int) -> bool:
-    prev = _prev_real_nonspace(tokens, real_idx)
+    # Skip newlines/comments: an `if` is still an if-EXPRESSION when it
+    # follows `=`, `and`, a comma, etc. across a line break (the reported
+    # multiline-if bug). A newline alone never makes `if` a statement here
+    # -- only a *completed value* before it (a NAME/number/`)`/`end`/...,
+    # none of which are in the expr-start sets below) does.
+    prev = _prev_real_significant(tokens, real_idx)
     if prev.type == "NEWLINE":
         return False  # no previous real token at all: file/slice start
     if prev.type == "KEYWORD":
@@ -759,12 +781,29 @@ def _parse_if_expr(sig: List[Token], k: int):
     return branches, (else_start, else_end), k
 
 
+def _range_has_bare_vararg(sig: List[Token], start: int, end: int) -> bool:
+    """True if a `...` appears in sig[start:end] at THIS function level --
+    i.e. not inside a nested `function ... end` literal (whose `...` would
+    belong to that nested function instead). Used to decide whether an
+    if-expression's wrapping IIFE must forward the enclosing function's
+    varargs."""
+    i = start
+    while i < end:
+        t = sig[i]
+        if t.type == "KEYWORD" and t.value == "function":
+            i = _scan_function_literal(sig, i)  # skip the whole nested function
+            continue
+        if t.value == "...":
+            return True
+        i += 1
+    return False
+
+
 def _desugar_if_expressions_one_pass(tokens: List[Token]):
     sig, real_idx = _sig_view(tokens)
     n = len(sig)
     k = 0
     replacements: List[Tuple[int, int, List[Token]]] = []
-    changed = False
     while k < n:
         tok = sig[k]
         if (tok.type == "KEYWORD" and tok.value == "if"
@@ -773,10 +812,22 @@ def _desugar_if_expressions_one_pass(tokens: List[Token]):
             if branches is None:
                 k += 1
                 continue
+            # If any branch/condition/else expression of this if-expression
+            # references `...` at this function level, the wrapping IIFE
+            # must be variadic and be CALLED with `...`, so the forwarded
+            # varargs still mean the enclosing function's arguments. Without
+            # this, `return if c then ... else nil` would put `...` inside a
+            # non-variadic anonymous function -> "cannot use '...' outside a
+            # vararg function". When there's no `...`, the plain `()` form is
+            # kept (adding `(...)` in a non-variadic enclosing scope would
+            # itself be an error).
+            va = _range_has_bare_vararg(sig, k, end_k)
             new_tokens: List[Token] = [
-                Token("OP", "("), Token("KEYWORD", "function"),
-                Token("OP", "("), Token("OP", ")"),
+                Token("OP", "("), Token("KEYWORD", "function"), Token("OP", "("),
             ]
+            if va:
+                new_tokens.append(Token("OP", "..."))
+            new_tokens.append(Token("OP", ")"))
             for i, (cs, ce, vs, ve) in enumerate(branches):
                 new_tokens.append(Token("KEYWORD", "if" if i == 0 else "elseif"))
                 new_tokens.extend(sig[cs:ce])
@@ -796,6 +847,8 @@ def _desugar_if_expressions_one_pass(tokens: List[Token]):
             # `(function()...end)()`, never `(function()...end())`.
             new_tokens.append(Token("OP", ")"))
             new_tokens.append(Token("OP", "("))
+            if va:
+                new_tokens.append(Token("OP", "..."))
             new_tokens.append(Token("OP", ")"))
 
             real_start = real_idx[k]
@@ -808,7 +861,6 @@ def _desugar_if_expressions_one_pass(tokens: List[Token]):
             last_consumed_sig = end_k - 1
             real_end = (real_idx[last_consumed_sig] + 1) if last_consumed_sig >= k else real_idx[k] + 1
             replacements.append((real_start, real_end, new_tokens))
-            changed = True
             k = end_k
             continue
         k += 1
