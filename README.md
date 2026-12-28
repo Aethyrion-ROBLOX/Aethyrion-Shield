@@ -8,6 +8,11 @@
 </p>
 
 <p align="center">
+  <b>Latest Update</b><br>
+  Today - Last Acc Bye Bye :(
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/python-3.8%2B-blue" alt="Python 3.8+">
   <img src="https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen" alt="No dependencies">
   <img src="https://img.shields.io/badge/target-Lua%205.1%2B%20%2F%20Luau-9cf" alt="Lua 5.1+ / Luau">
