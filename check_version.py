@@ -9,7 +9,7 @@ can run by hand too:
 
     python check_version.py OWNER/REPO [BRANCH] [VERSION_FILE_PATH]
 
-e.g.  python check_version.py Fedxrxl/AethyrionShield main VERSION
+e.g.  python check_version.py Aethyrion-ROBLOX/Aethyrion-Shield main VERSION
 
 How it works
 ------------
@@ -38,10 +38,32 @@ import urllib.error
 from urllib.parse import quote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
-    from utils import VERSION as LOCAL_VERSION
-except Exception:
-    LOCAL_VERSION = "0.0.0"
+
+
+def _read_local_version() -> str:
+    """The version of THIS copy. Read straight from the `VERSION` file next
+    to this script -- the same single source of truth the banner and the
+    launcher use. This deliberately does NOT depend on importing the heavy
+    `utils` package: if that import fails (e.g. an unrelated `utils` package
+    shadowing ours on the path), the version must still be correct rather
+    than falling back to a meaningless 0.0.0. Order: VERSION file, then the
+    utils import, then a sane default."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        with open(os.path.join(here, "VERSION"), "r", encoding="utf-8-sig") as fh:
+            first = fh.read().strip().splitlines()
+            if first and first[0].strip():
+                return first[0].strip()
+    except OSError:
+        pass
+    try:
+        from utils import VERSION as v
+        return v
+    except Exception:
+        return "2.0.0"
+
+
+LOCAL_VERSION = _read_local_version()
 
 # Owner/repo must look like "owner/repo"; also used to reject the shipped
 # placeholder so an un-configured launcher says "not set up" instead of
@@ -113,7 +135,7 @@ def main(argv=None) -> int:
     if not _is_configured(repo):
         print("[version] Update check isn't set up yet (no public repo configured).")
         print("          Set the update repo in the launcher's settings (option 20),")
-        print("          or edit UPDATE_REPO in aethyrion_settings.bat, e.g. Fedxrxl/AethyrionShield.")
+        print("          or edit UPDATE_REPO in aethyrion_settings.bat, e.g. Aethyrion-ROBLOX/Aethyrion-Shield.")
         return 0
 
     try:

@@ -54,6 +54,64 @@ except Exception:
 
 PRELUDE = open(os.path.join(HERE, "prelude.lua")).read()
 
+# --------------------------------------------------------------------------
+# Real Luau runtime (optional). Section 12 requires that Luau compatibility
+# be proven against an actual Luau runtime, not just a Lua VM -- so if a
+# `luau` binary is reachable we run genuine Luau equivalence checks, and if
+# it is NOT we mark those checks SKIPPED (never passed). We deliberately do
+# NOT ship a luau binary (platform-specific); point the suite at one with
+# the AETHYRION_LUAU env var or by putting `luau` on PATH.
+# Luau sandboxes the global `os` table as read-only, so the lupa prelude's
+# `os.time = ...` mutation is rebound to a fresh table for Luau only.
+# --------------------------------------------------------------------------
+import shutil as _shutil
+import subprocess as _subprocess
+import tempfile as _tempfile
+
+PRELUDE_LUAU = PRELUDE.replace(
+    "os = os or {}; os.time = function() return 0 end",
+    "os = { time = function() return 0 end, clock = function() return 0 end, "
+    "date = function() return '' end }")
+
+
+def _find_luau():
+    cand = os.environ.get("AETHYRION_LUAU") or _shutil.which("luau")
+    if not cand or not os.path.exists(cand):
+        return None
+    try:
+        p = os.path.join(_tempfile.gettempdir(), "_aeth_luau_probe.luau")
+        with open(p, "w") as f:
+            f.write("print(1)")
+        r = _subprocess.run([cand, p], capture_output=True, text=True, timeout=20)
+        os.unlink(p)
+        return cand if (r.returncode == 0 and r.stdout.strip() == "1") else None
+    except Exception:
+        return None
+
+
+_LUAU = _find_luau()
+_HAVE_LUAU = _LUAU is not None
+
+
+def _run_luau(src, luau_syntax=True):
+    """Run `src` (a chunk ending in `return <expr>`) in the real Luau
+    runtime and return tostring() of its result. Wrapped in a vararg
+    function so a top-level `return` and top-level `...` both behave as
+    they do when the chunk is executed directly. Raises on a Luau error."""
+    prog = ("local __p = print\n" + PRELUDE_LUAU
+            + "\nlocal function __M(...)\n" + src + "\nend\n__p(tostring(__M()))")
+    p = _tempfile.NamedTemporaryFile("w", suffix=".luau", delete=False)
+    p.write(prog)
+    p.close()
+    try:
+        r = _subprocess.run([_LUAU, p.name], capture_output=True, text=True, timeout=30)
+    finally:
+        os.unlink(p.name)
+    if r.returncode != 0:
+        err = (r.stderr.strip().splitlines() or ["(no stderr)"])[-1]
+        raise RuntimeError(err[:160])
+    return r.stdout.strip()
+
 # Hand-computed expected results for the Luau samples (whose raw form uses
 # Luau-only syntax a stock-Lua VM can't run, so there's no "run the
 # original" baseline -- these pin the desugaring's correctness directly).
@@ -811,7 +869,7 @@ def phase_version(res):
                     ("2.10.0", "2.9.0", 1), ("v2.0", "2.0.0", 0), ("1.0", "1.0.0", 0),
                     ("3", "2.9.9", 1), ("2.0.0-beta", "2.0.0", 0)]:
         check(f"compare({a},{b})", cv.compare_versions(a, b) == e)
-    check("configured-real", cv._is_configured("Fedxrxl/AethyrionShield"))
+    check("configured-real", cv._is_configured("Aethyrion-ROBLOX/Aethyrion-Shield"))
     check("configured-placeholder", not cv._is_configured("your-username/your-repo"))
     check("url", cv.version_url("o/r", "main", "VERSION")
           == "https://raw.githubusercontent.com/o/r/main/VERSION")
@@ -832,6 +890,450 @@ def phase_version(res):
         cv.main = _real_main
 
 
+def phase_import_robustness(res):
+    """main.py must import its local `utils` package even when a DIFFERENT
+    `utils` is earlier on the path and the script directory isn't added
+    automatically (Python's -P/safe-path mode). Reproduces the reported
+    "cannot import name 'obfuscate' from 'utils' (unknown location)" and
+    verifies main.py now forces its own directory onto sys.path first."""
+    import subprocess
+    import tempfile
+    conflict = tempfile.mkdtemp()
+    os.makedirs(os.path.join(conflict, "utils"), exist_ok=True)
+    with open(os.path.join(conflict, "utils", "unrelated.py"), "w") as fh:
+        fh.write("# a conflicting namespace 'utils' with no obfuscate\n")
+    env = dict(os.environ, PYTHONPATH=conflict)
+    main_py = os.path.join(ROOT, "main.py")
+    try:
+        r = subprocess.run([sys.executable, "-P", main_py, "--help"],
+                           cwd=conflict, env=env, capture_output=True, text=True, timeout=60)
+        if r.returncode == 0 and "usage:" in (r.stdout + r.stderr):
+            res.ok()
+        else:
+            res.bad("regression/import-robustness",
+                    "main.py failed to import local utils with a conflicting utils on the path: "
+                    + (r.stderr or r.stdout).strip().splitlines()[-1] if (r.stderr or r.stdout) else "(no output)")
+        # check_version.py must be equally robust AND still report the real
+        # version (read from the VERSION file) rather than the 0.0.0 fallback,
+        # even when the utils import is shadowed.
+        cv_py = os.path.join(ROOT, "check_version.py")
+        r2 = subprocess.run([sys.executable, "-P", cv_py, "your-username/your-repo"],
+                            cwd=conflict, env=env, capture_output=True, text=True, timeout=60)
+        try:
+            with open(os.path.join(ROOT, "VERSION"), encoding="utf-8-sig") as fh:
+                expected_v = fh.read().strip().splitlines()[0].strip()
+        except OSError:
+            expected_v = "2.0.0"
+        out2 = r2.stdout + r2.stderr
+        if r2.returncode == 0 and f"v{expected_v}" in out2 and "v0.0.0" not in out2:
+            res.ok()
+        else:
+            res.bad("regression/import-robustness-checkversion",
+                    f"check_version reported wrong version under shadowed utils "
+                    f"(expected v{expected_v}): {out2.strip()[:120]}")
+    except Exception as e:
+        res.bad("regression/import-robustness", f"{type(e).__name__}: {e}")
+
+
+# --------------------------------------------------------------------------
+# New-feature phases (string encryption, extended numbers, profiles,
+# one-line/Luau regressions, 100-seed determinism+polymorphism) and genuine
+# Luau runtime equivalence.
+# --------------------------------------------------------------------------
+
+# Features/keywords not supported by Luau -> skip those samples for the real
+# Luau runner (still fully covered by lupa / Lua 5.5).
+_LUAU_UNSUPPORTED = ("goto", "::")
+
+
+def _luau_can_run(src):
+    return not any(tok in src for tok in _LUAU_UNSUPPORTED)
+
+
+def phase_string_crypt(res):
+    """Runtime string ENCRYPTION must reproduce every byte exactly: empty
+    strings, embedded quotes/newlines, all byte values, UTF-8, and strings
+    used as table keys / API names. Checked in Lua 5.5 (lupa) and, when
+    available, in real Luau."""
+    cases = [
+        ('return ""', ),
+        ('return "A".."B".."C"', ),
+        ('return "Players".."|".."Workspace"', ),
+        ('local t={} t["Name"]="x" return t.Name', ),          # key-as-string
+        ('return ("héllo \\226\\152\\131 café")', ),           # utf-8 bytes
+        ('return "tab\\tnnew\\nline"', ),                      # escapes
+        ('return "quote\\"inside and \'apos\'"', ),            # quotes
+        ('local s="" for i=0,255 do if i~=10 then s=s..string.char(i) end end return #s', ),
+        ('return string.format("%s=%d","k",7)', ),
+    ]
+    for (src,) in cases:
+        for variant in ("encrypt", "encrypt-split"):
+            od = dict(string_mode="encrypt", split_strings=(variant == "encrypt-split"),
+                      flatten=False, closures=False, junk_count=0, dead_code_count=0,
+                      obfuscate_numbers=False, banner=True)
+            for seed in (1, 2, 7):
+                out, rep = obfuscate(src, _clone(ObfuscateOptions(seed=seed, **od)))
+                if rep.strings_mode != "encrypt":
+                    res.bad(f"strcrypt/{variant}/s{seed}", "mode not encrypt")
+                    continue
+                # plaintext of a recognizable literal must be GONE
+                if 'Players' in out or 'Workspace' in out:
+                    res.bad(f"strcrypt/{variant}/s{seed}", "plaintext leaked", out)
+                    continue
+                serr = _structural_ok(out, luau=False)
+                if serr:
+                    res.bad(f"strcrypt/{variant}/s{seed}", f"STRUCT {serr}", out)
+                    continue
+                if not _HAVE_LUPA:
+                    res.skip("lupa not installed (runtime equivalence)")
+                else:
+                    try:
+                        want = _canon(_run_lua(src))
+                        got = _canon(_run_lua(out))
+                    except Exception as e:
+                        res.bad(f"strcrypt/{variant}/s{seed}", f"RUNTIME55 {e}", out)
+                        continue
+                    if got != want:
+                        res.bad(f"strcrypt/{variant}/s{seed}", f"5.5 MISMATCH got={got} want={want}", out)
+                        continue
+                if _HAVE_LUAU:
+                    try:
+                        wl = _run_luau(src)
+                        gl = _run_luau(out)
+                    except Exception as e:
+                        res.bad(f"strcrypt/{variant}/s{seed}", f"RUNTIME_LUAU {e}", out)
+                        continue
+                    if gl != wl:
+                        res.bad(f"strcrypt/{variant}/s{seed}", f"LUAU MISMATCH got={gl!r} want={wl!r}", out)
+                        continue
+                    res.ok()
+                else:
+                    res.skip("luau runtime not available (set AETHYRION_LUAU or add luau to PATH)")
+
+
+def phase_numbers_ext(res):
+    """Extended number obfuscation: hex integers, colour maths and masks
+    reproduce exactly; floats/scientific are left untouched (precision)."""
+    cases = [
+        ('return 0xFF + 0x10 - 0x1', ),
+        ('local m=0xDEAD return m', ),
+        ('return (0xFF*65536)+(0xA0*256)+0x20', ),             # colour int
+        ('return 255 + 0x100 * 2', ),
+        ('return 3.14159 + 2.5e3 - 0.0', ),                    # floats: exact, untouched
+        ('return 0xFFFFFFFFFFFFFFFF', ),                       # too big: left alone
+    ]
+    for (src,) in cases:
+        for seed in (1, 2, 3, 4, 5):
+            out, _ = obfuscate(src, _clone(ObfuscateOptions(
+                seed=seed, obfuscate_numbers=True, encode_strings=False,
+                flatten=False, closures=False, junk_count=0, dead_code_count=0, banner=False)))
+            serr = _structural_ok(out, luau=False)
+            if serr:
+                res.bad(f"numbers/{src[:18]}/s{seed}", f"STRUCT {serr}", out)
+                continue
+            if not _HAVE_LUPA:
+                res.skip("lupa not installed (runtime equivalence)")
+                continue
+            try:
+                if _canon(_run_lua(out)) != _canon(_run_lua(src)):
+                    res.bad(f"numbers/{src[:18]}/s{seed}", "5.5 MISMATCH", out)
+                    continue
+            except Exception as e:
+                res.bad(f"numbers/{src[:18]}/s{seed}", f"RUNTIME55 {e}", out)
+                continue
+            if _HAVE_LUAU:
+                try:
+                    if _run_luau(src) != _run_luau(out):
+                        res.bad(f"numbers/{src[:18]}/s{seed}", "LUAU MISMATCH", out)
+                        continue
+                except Exception as e:
+                    res.bad(f"numbers/{src[:18]}/s{seed}", f"RUNTIME_LUAU {e}", out)
+                    continue
+                res.ok()
+            else:
+                res.skip("luau runtime not available (set AETHYRION_LUAU or add luau to PATH)")
+
+
+def phase_profiles(res):
+    """Every named profile must (a) resolve, (b) produce structurally valid
+    output, and (c) preserve behaviour. Also verifies the preset semantics
+    (basic has no structural passes; strong/extreme actually encrypt)."""
+    from utils import profiles as _profiles
+    files = sorted(glob.glob(os.path.join(HERE, "samples", "lua", "*.lua")))[:12]
+    for prof in ("basic", "standard", "strong", "extreme"):
+        base = _profiles.resolve_profile(prof)
+        # preset sanity
+        if prof == "basic" and (base["flatten"] or base["closures"] or base["junk_count"]):
+            res.bad(f"profile/{prof}", "basic should have no structural passes")
+        if prof in ("strong", "extreme") and base["string_mode"] != "encrypt":
+            res.bad(f"profile/{prof}", "strong/extreme must encrypt strings")
+        if prof == "extreme" and not (base["split_strings"] and base["one_line"]):
+            res.bad(f"profile/{prof}", "extreme must split + one-line")
+        for path in files:
+            src = open(path).read()
+            name = os.path.splitext(os.path.basename(path))[0]
+            for seed in (0, 3):
+                out, _ = obfuscate(src, _clone(ObfuscateOptions(
+                    seed=seed,
+                    string_mode=base["string_mode"], split_strings=base["split_strings"],
+                    one_line=base["one_line"], obfuscate_tables=base["obfuscate_tables"],
+                    rename_table_keys=base["rename_table_keys"],
+                    junk_count=base["junk_count"], dead_code_count=base["dead_code_count"],
+                    flatten=base["flatten"], closures=base["closures"])))
+                serr = _structural_ok(out, luau=False)
+                if serr:
+                    res.bad(f"profile/{prof}/{name}/s{seed}", f"STRUCT {serr}", out)
+                    continue
+                if not _HAVE_LUPA:
+                    res.skip("lupa not installed (runtime equivalence)")
+                    continue
+                try:
+                    if _canon(_run_lua(out)) != _canon(_run_lua(src)):
+                        res.bad(f"profile/{prof}/{name}/s{seed}", "MISMATCH", out)
+                        continue
+                except Exception as e:
+                    res.bad(f"profile/{prof}/{name}/s{seed}", f"RUNTIME {e}", out)
+                    continue
+                res.ok()
+
+
+def phase_oneline_luau(res):
+    """Regression for the two one-line minifier defects fixed this pass:
+    (1) empty statement after a block opener (`then;`), (2) leading empty
+    statement after the banner comment (`--[[..]];`). Luau rejects empty
+    statements; Lua tolerates them. Verified structurally always, and in
+    real Luau when available."""
+    probes = [
+        "local x = 0\nif x == 0 then x = 1 end\nreturn x",        # empty-ish blocks
+        "local t = {}\nfor i=1,3 do t[i]=i end\nreturn #t",
+        "local function f() end\nf()\nreturn 7",
+        'local s=""\nif #s==0 then else s="x" end\nreturn s',     # empty then-branch
+    ]
+    for i, src in enumerate(probes):
+        for od in (dict(one_line=True, string_mode="escape"),
+                   dict(one_line=True, string_mode="encrypt"),
+                   dict(one_line=True, string_mode="encrypt", banner=False)):
+            out, _ = obfuscate(src, _clone(ObfuscateOptions(seed=1, **od)))
+            # must contain no empty-statement patterns
+            flat = out
+            bad_pat = next((p for p in (";;", "then;", "do;", "else;", "repeat;")
+                            if p in flat.replace(" ", "")), None)
+            # leading ';' (ignoring the banner comment + spaces)
+            body = flat.split("]]", 1)[-1] if flat.startswith("--[[") else flat
+            if body.lstrip().startswith(";"):
+                bad_pat = bad_pat or "leading ;"
+            if bad_pat:
+                res.bad(f"oneline/{i}", f"empty-statement {bad_pat!r}", out)
+                continue
+            if _HAVE_LUAU:
+                try:
+                    if _run_luau(src) != _run_luau(out):
+                        res.bad(f"oneline/{i}", "LUAU MISMATCH", out)
+                        continue
+                except Exception as e:
+                    res.bad(f"oneline/{i}", f"LUAU {e}", out)
+                    continue
+                res.ok()
+            else:
+                res.skip("luau runtime not available (set AETHYRION_LUAU or add luau to PATH)")
+
+
+def phase_seed_matrix(res):
+    """Section 12: >=100 seeds on the core pipeline. For each seed the
+    output must (a) run equivalently and (b) be deterministic (same seed =>
+    identical bytes). Across seeds the outputs must differ (polymorphism)."""
+    src = open(os.path.join(HERE, "samples", "lua", "09_roblox_shape.lua")).read()
+    N = 120
+    distinct = set()
+    want = _canon(_run_lua(src)) if _HAVE_LUPA else None
+    for seed in range(N):
+        o1, _ = obfuscate(src, _clone(ObfuscateOptions(seed=seed, string_mode="encrypt")))
+        o2, _ = obfuscate(src, _clone(ObfuscateOptions(seed=seed, string_mode="encrypt")))
+        if o1 != o2:
+            res.bad(f"seedmatrix/s{seed}", "non-deterministic for same seed")
+            continue
+        distinct.add(o1)
+        if not _HAVE_LUPA:
+            res.skip("lupa not installed (runtime equivalence)")
+            continue
+        try:
+            if _canon(_run_lua(o1)) != want:
+                res.bad(f"seedmatrix/s{seed}", "MISMATCH", o1)
+                continue
+        except Exception as e:
+            res.bad(f"seedmatrix/s{seed}", f"RUNTIME {e}", o1)
+            continue
+        res.ok()
+    # polymorphism: expect the vast majority of seeds to yield unique output
+    if len(distinct) < int(N * 0.9):
+        res.bad("seedmatrix/polymorphism",
+                f"only {len(distinct)}/{N} distinct outputs across seeds")
+    else:
+        res.ok()
+
+
+def phase_luau_equiv(res):
+    """Genuine Luau runtime equivalence: run the ORIGINAL and the obfuscated
+    output in a real Luau VM and compare, across a curated option matrix.
+    SKIPPED (never passed) if no luau binary is reachable."""
+    if not _HAVE_LUAU:
+        res.skip("luau runtime not available (set AETHYRION_LUAU or add luau to PATH)")
+        return
+    variants = [
+        ("default", dict()),
+        ("basic", dict(obfuscate_tables=False, junk_count=0, dead_code_count=0,
+                       flatten=False, closures=False)),
+        ("strong", dict(string_mode="encrypt", junk_count=6, dead_code_count=3)),
+        ("extreme", dict(string_mode="encrypt", split_strings=True, one_line=True,
+                         junk_count=8, dead_code_count=3)),
+    ]
+    lua_files = sorted(glob.glob(os.path.join(HERE, "samples", "lua", "*.lua")))
+    luau_files = sorted(glob.glob(os.path.join(HERE, "samples", "luau", "*.luau")))
+    for path, is_luau in ([(p, False) for p in lua_files]
+                          + [(p, True) for p in luau_files]):
+        src = open(path).read()
+        name = os.path.splitext(os.path.basename(path))[0]
+        if not _luau_can_run(src):
+            res.skip("luau: sample uses goto/label (unsupported in Luau)")
+            continue
+        try:
+            want = _run_luau(src)
+        except Exception as e:
+            # Original itself won't run under Luau (some lua-only idiom) --
+            # not an obfuscator failure; skip honestly.
+            res.skip(f"luau: baseline unrunnable ({name})")
+            continue
+        for vname, od in variants:
+            out, _ = obfuscate(src, _clone(ObfuscateOptions(seed=1, luau=is_luau, **od)))
+            try:
+                got = _run_luau(out, luau_syntax=is_luau)
+            except Exception as e:
+                res.bad(f"luau/{name}/{vname}", f"LUAU {e}", out)
+                continue
+            if got != want:
+                res.bad(f"luau/{name}/{vname}", f"MISMATCH got={got!r} want={want!r}", out)
+                continue
+            res.ok()
+
+
+def phase_decoder_option_removed(res):
+    """Regression for finding #1: the dead `obfuscate_decoder` constructor
+    param was removed. Constructing with it must now fail, and normal
+    construction + encryption must still work."""
+    import random as _r
+    from utils.string_crypt import StringCrypt
+    from utils.namegen import NameGenerator
+    ng = NameGenerator(_r.Random(1))
+    try:
+        StringCrypt(_r.Random(1), ng, obfuscate_decoder=True)
+        res.bad("decoder-opt/removed", "obfuscate_decoder is still accepted")
+    except TypeError:
+        res.ok()
+    try:
+        sc = StringCrypt(_r.Random(1), NameGenerator(_r.Random(1)), allow_split=True)
+        sc.encode_ref(b"hello")
+        if sc.preamble():
+            res.ok()
+        else:
+            res.bad("decoder-opt/normal", "no preamble emitted")
+    except Exception as e:
+        res.bad("decoder-opt/normal", f"{type(e).__name__}: {e}")
+
+
+def phase_watermark(res):
+    """Regression for finding #2: --watermark embeds a PLAIN readable
+    comment (NOT encrypted), is injection-safe, deterministic in the seed,
+    off by default, and behaviour-preserving."""
+    src = 'return "Players".."!"'
+    o, rep = obfuscate(src, _clone(ObfuscateOptions(
+        seed=5, watermark="Acme ]]Game", string_mode="encrypt")))
+    # (a) the watermark text is present as readable plaintext (NOT encrypted)
+    if "wm:Acme Game" in o and rep.watermark_embedded:
+        res.ok()
+    else:
+        res.bad("wm/readable", "watermark not present as a readable comment", o)
+    # (b) injection-safe: the user's literal ']]' was stripped
+    if "]]Game" in o:
+        res.bad("wm/inject", "user ']]' not stripped from watermark", o)
+    else:
+        res.ok()
+    # (c) a build fingerprint is present and deterministic in the seed
+    o2, _ = obfuscate(src, _clone(ObfuscateOptions(
+        seed=5, watermark="Acme ]]Game", string_mode="encrypt")))
+    if "build:" in o and o == o2:
+        res.ok()
+    else:
+        res.bad("wm/determinism", "fingerprint missing or non-deterministic")
+    # (d) OFF by default -- no marker when not requested
+    o3, r3 = obfuscate(src, _clone(ObfuscateOptions(seed=5)))
+    if (not r3.watermark_embedded) and "build:" not in o3 and "wm:" not in o3:
+        res.ok()
+    else:
+        res.bad("wm/default", "watermark present when not requested", o3)
+    # (e) behaviour-preserving (runtime: Lua 5.5, and Luau if available)
+    if not _HAVE_LUPA:
+        res.skip("lupa not installed (runtime equivalence)")
+    elif _canon(_run_lua(o)) == _canon(_run_lua(src)):
+        res.ok()
+    else:
+        res.bad("wm/runtime55", "watermarked output changed behaviour", o)
+    if _HAVE_LUAU:
+        try:
+            if _run_luau(o) == _run_luau(src):
+                res.ok()
+            else:
+                res.bad("wm/runtimeluau", "MISMATCH", o)
+        except Exception as e:
+            res.bad("wm/runtimeluau", f"LUAU {e}", o)
+    else:
+        res.skip("luau runtime not available (set AETHYRION_LUAU or add luau to PATH)")
+
+
+def phase_crypt_arith_path(res):
+    """Regression for finding #3: prove the decoder's pure-arithmetic XOR
+    fallback (the path taken when `bit32` is absent) round-trips exactly,
+    by executing generated output under Lua 5.1 -- which, unlike 5.2/Luau,
+    has no bit32 at all. Complements phase_string_crypt (5.5 + Luau)."""
+    import importlib, random as _r
+    try:
+        l51 = importlib.import_module("lupa.lua51")
+    except Exception:
+        res.skip("lupa lua51 variant unavailable (arithmetic-path check)")
+        return
+    from utils.string_crypt import StringCrypt
+    from utils.namegen import NameGenerator
+
+    def ck(b):
+        n = 0
+        for i, c in enumerate(b):
+            n = (n + c * (i + 1)) % 2147483647
+        return f"{len(b)}:{n}"
+
+    cases = [b"", b"Players", bytes(range(256)), "café ☃".encode(), b'"q\'\n\\\x00]]']
+    expected = [ck(c) for c in cases]
+    for seed in (1, 2, 3):
+        rng = _r.Random(seed)
+        sc = StringCrypt(rng, NameGenerator(rng), allow_split=True)
+        refs = [sc.encode_ref(c) for c in cases]
+        prog = (sc.preamble()
+                + "\nlocal function ck(s) local n=0 for i=1,#s do "
+                  "n=(n+string.byte(s,i)*i)%2147483647 end return #s..':'..n end\n_R={}\n")
+        for k, r in enumerate(refs):
+            prog += f"_R[{k+1}]=ck({r})\n"
+        try:
+            rt = l51.LuaRuntime(unpack_returned_tuples=True)
+            rt.execute(prog)
+            got = [str(rt.eval(f"_R[{k+1}]")) for k in range(len(cases))]
+        except Exception as e:
+            res.bad(f"crypt-arith/lua51/s{seed}", f"EXEC {e}")
+            continue
+        if got == expected:
+            res.ok()
+        else:
+            diff = next(((e, g) for e, g in zip(expected, got) if e != g), None)
+            res.bad(f"crypt-arith/lua51/s{seed}", f"arith-path mismatch {diff}")
+
+
 def main():
     res = Results()
     print("=" * 70)
@@ -843,11 +1345,27 @@ def main():
         print("!! SKIPPED (counted as skipped, NOT as passed). Install it with")
         print("!! `pip install lupa` to actually prove the obfuscator preserves")
         print("!! behaviour. Structural + regression checks still run below.")
+    if _HAVE_LUAU:
+        print(f"Luau runtime: {_LUAU}  (genuine Luau equivalence ENABLED)")
+    else:
+        print("Luau runtime: NOT FOUND -- Luau-specific checks are SKIPPED "
+              "(counted as skipped, NOT passed).")
+        print("   Point the suite at one via AETHYRION_LUAU=/path/to/luau or `luau` on PATH.")
     print("=" * 70)
 
     phase_samples(res)
     phase_regressions(res)
     phase_version(res)
+    phase_import_robustness(res)
+    phase_string_crypt(res)
+    phase_numbers_ext(res)
+    phase_profiles(res)
+    phase_oneline_luau(res)
+    phase_seed_matrix(res)
+    phase_decoder_option_removed(res)
+    phase_watermark(res)
+    phase_crypt_arith_path(res)
+    phase_luau_equiv(res)
 
     print(f"  passed:  {res.passed}")
     print(f"  failed:  {res.failed}")

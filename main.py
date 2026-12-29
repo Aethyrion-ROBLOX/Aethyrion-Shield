@@ -45,12 +45,23 @@ see what would happen without actually pushing.
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
 
-from utils import obfuscate, ObfuscateOptions, VERSION
-from utils import github_sync
-from utils import roblox
+# Guarantee the folder containing main.py (which holds the local `utils`
+# package) is the FIRST entry on sys.path, no matter how the script is
+# launched. Without this, an unrelated `utils` already on the path -- a
+# very common package name, e.g. one sitting in the user's site-packages,
+# or a namespace-package `utils` directory elsewhere -- can shadow ours and
+# cause: ImportError: cannot import name 'obfuscate' from 'utils' (unknown
+# location). Inserting our own directory first makes the local package win.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from utils import obfuscate, ObfuscateOptions, VERSION  # noqa: E402
+from utils import github_sync  # noqa: E402
+from utils import roblox  # noqa: E402
+from utils import profiles  # noqa: E402
 
 BASE_DIR = Path(__file__).resolve().parent
 LOGS_DIR = BASE_DIR / "logs"
@@ -76,6 +87,34 @@ def main(argv=None) -> int:
     parser.add_argument("input", help="Path to the Lua/Luau source file")
     parser.add_argument("-o", "--output", help="Output path (default: ./output/<name>_obf.lua)")
 
+    parser.add_argument(
+        "--profile", choices=("basic", "standard", "strong", "extreme"),
+        default=None,
+        help="Protection profile preset (default: standard). 'basic' = light "
+             "rename+encode only; 'standard' = the full historical defaults; "
+             "'strong' = standard + real runtime string ENCRYPTION + heavier "
+             "junk; 'extreme' = strong + string splitting + one-line + heaviest "
+             "junk. Any explicit flag below overrides the profile's choice for "
+             "that setting.")
+    parser.add_argument(
+        "--string-mode", choices=("escape", "encrypt"), default=None,
+        help="How string literals are hidden: 'escape' = static \\ddd decimal "
+             "re-encoding (no runtime decoder); 'encrypt' = real runtime "
+             "XOR/additive decryption via an injected pure-Lua decoder, so the "
+             "plaintext never appears in the output. Overrides the profile.")
+    parser.add_argument(
+        "--split-strings", action="store_true",
+        help="When string encryption is on, split some strings into runtime-"
+             "concatenated encrypted chunks (extra obfuscation; implied by "
+             "--profile extreme).")
+    parser.add_argument(
+        "--watermark", metavar="TEXT", default=None,
+        help="Embed an optional, benign build fingerprint + custom watermark as "
+             "a plain Lua comment at the top of the output (off by default). It "
+             "is NOT encrypted or hidden -- it is readable text meant for build "
+             "identification. Never networked, never destructive, no runtime "
+             "effect. The fingerprint is deterministic in the seed.")
+
     parser.add_argument("--no-rename-vars", action="store_true", help="Don't rename local variables/parameters")
     parser.add_argument("--no-rename-functions", action="store_true", help="Don't rename functions defined in this file")
     parser.add_argument("--no-strings", action="store_true",
@@ -94,8 +133,8 @@ def main(argv=None) -> int:
              "turning it on never breaks anything -- it just renames less than you might "
              "expect for tables that don't qualify."
     )
-    parser.add_argument("--junk", type=int, default=4, metavar="N", help="Junk statements inserted per block (default 4; 0 disables)")
-    parser.add_argument("--dead-code", type=int, default=2, metavar="N", help="Dead-code blocks injected per block (default 2; 0 disables)")
+    parser.add_argument("--junk", type=int, default=None, metavar="N", help="Junk statements inserted per block (overrides the profile; 0 disables)")
+    parser.add_argument("--dead-code", type=int, default=None, metavar="N", help="Dead-code blocks injected per block (overrides the profile; 0 disables)")
     parser.add_argument("--no-flatten", action="store_true", help="Don't flatten control flow into a state machine")
     parser.add_argument("--no-closures", action="store_true", help="Don't route file-level functions through a dispatch table")
     parser.add_argument("--no-minify", action="store_true", help="Keep line breaks and re-indent by nesting (readable, not compact)")
@@ -163,24 +202,35 @@ def main(argv=None) -> int:
         print(f"Error: could not read '{args.input}': {exc}", file=sys.stderr)
         return 1
 
+    # Start from the chosen profile's baseline, then let explicit flags win.
+    # A `--no-X` flag can only ever turn X OFF (it never re-enables something
+    # the profile disabled); numeric/string options fall back to the profile
+    # value when not given on the command line.
+    try:
+        base = profiles.resolve_profile(args.profile)
+    except ValueError as exc:  # pragma: no cover (argparse choices guard it)
+        parser.error(str(exc))
     opts = ObfuscateOptions(
-        rename_vars=not args.no_rename_vars,
-        rename_functions=not args.no_rename_functions,
-        encode_strings=not args.no_strings,
-        obfuscate_numbers=not args.no_numbers,
-        obfuscate_tables=not args.no_tables,
-        rename_table_keys=args.rename_keys,
-        junk_count=args.junk,
-        dead_code_count=args.dead_code,
-        flatten=not args.no_flatten,
-        closures=not args.no_closures,
+        rename_vars=base["rename_vars"] and not args.no_rename_vars,
+        rename_functions=base["rename_functions"] and not args.no_rename_functions,
+        encode_strings=base["encode_strings"] and not args.no_strings,
+        obfuscate_numbers=base["obfuscate_numbers"] and not args.no_numbers,
+        obfuscate_tables=base["obfuscate_tables"] and not args.no_tables,
+        rename_table_keys=base["rename_table_keys"] or args.rename_keys,
+        junk_count=args.junk if args.junk is not None else base["junk_count"],
+        dead_code_count=args.dead_code if args.dead_code is not None else base["dead_code_count"],
+        flatten=base["flatten"] and not args.no_flatten,
+        closures=base["closures"] and not args.no_closures,
         minify=not args.no_minify,
         banner=not args.no_banner,
-        one_line=args.one_line,
+        one_line=base["one_line"] or args.one_line,
         luau=args.luau,
         seed=args.seed,
+        string_mode=args.string_mode if args.string_mode is not None else base["string_mode"],
+        split_strings=base["split_strings"] or args.split_strings,
+        watermark=args.watermark,
     )
-    log.info("options=%s", opts)
+    log.info("profile=%s options=%s", args.profile or profiles.DEFAULT_PROFILE, opts)
 
     # Roblox place/model file? (.rbxlx/.rbxmx XML, or binary .rbxl/.rbxm --
     # the latter is refused with instructions.) Detected by extension OR by

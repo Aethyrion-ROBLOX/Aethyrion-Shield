@@ -69,6 +69,16 @@ _RENDER_TRAILING_CONTINUATION_VALUES = {
 }
 _RENDER_TRAILING_CONTINUATION_KEYWORDS = {"and", "or", "not"}
 
+# Block-opener keywords after which a statement separator would be an
+# *empty statement* (`then ;`, `do ;`, `else ;`, `repeat ;`). Lua 5.2+
+# tolerates empty statements, but Roblox Luau's parser rejects them
+# ("Expected identifier when parsing expression, got ';'"). So in one-line
+# mode we must NOT turn the NEWLINE right after one of these into a `;` --
+# the block body simply follows directly (_needs_space still keeps the
+# tokens from gluing, e.g. an empty `if c then end` renders `then end`).
+# This keeps one-line output valid on BOTH Lua 5.1-5.5 and Luau.
+_RENDER_BLOCK_OPENER_KEYWORDS = {"then", "do", "else", "repeat"}
+
 _OPENERS = {"(", "[", "{"}
 _CLOSERS = {")", "]", "}"}
 # Tokens that, at the start of a physical line, visually belong one
@@ -267,10 +277,30 @@ def render(tokens: List[Token], collapse_blank_lines: bool = True,
                     or (prv.type == "KEYWORD" and prv.value in _RENDER_TRAILING_CONTINUATION_KEYWORDS)
                 ):
                     continue
+                # A separator right after a block-opener keyword would be
+                # an empty statement, which Luau rejects. Skip it; the
+                # block body follows directly (and _needs_space prevents
+                # any token gluing).
+                if prv is not None and prv.type == "KEYWORD" \
+                        and prv.value in _RENDER_BLOCK_OPENER_KEYWORDS:
+                    continue
+                # Real statement boundary. We only need an explicit ';' to
+                # break Lua's prefix-expression ambiguity -- i.e. when the
+                # NEXT statement starts with '(' or '[', which would
+                # otherwise glue onto the previous expression as a call or
+                # index (`a=b\n(f)()` -> `a=b(f)()`). In every other case a
+                # separator is unnecessary (two statements sit fine with
+                # just the space _needs_space inserts) AND a ';' there would
+                # frequently be an *empty statement* -- after a function
+                # header `)`, after `end`, etc. -- which Luau rejects. So
+                # emit ';' only before '('/'[', a space otherwise. Valid on
+                # both Lua 5.1-5.5 and Luau; semantics are unchanged.
                 if wrote_anything and prev_text not in ("", ";"):
-                    parts.append(";")
-                    prev_text = ";"
-                    prev = Token("OP", ";")
+                    nxt2 = _next_significant_token(tokens, idx + 1)
+                    if nxt2 is not None and nxt2.value and nxt2.value[0] in ("(", "["):
+                        parts.append(";")
+                        prev_text = ";"
+                        prev = Token("OP", ";")
                 continue
             if at_line_start:
                 blank_run += 1

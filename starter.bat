@@ -147,6 +147,7 @@ REM below by aethyrion_settings.bat if one exists from a previous run)
 REM ---------------------------------------------------------------------
 set "SETTINGS_FILE=%~dp0aethyrion_settings.bat"
 
+set "PROFILE=standard"
 set "RENAME_VARS=ON"
 set "RENAME_FUNCS=ON"
 set "STR_OBF=ON"
@@ -175,7 +176,7 @@ REM Update check: point this at the PUBLIC repo you host Aethyrion Shield in
 REM (owner/repo). Leave UPDATE_REPO blank and the check just says "not set
 REM up" and does nothing. It only ever READS a public file -- no token.
 set "UPDATE_CHECK=ON"
-set "UPDATE_REPO=Fedxrxl/AethyrionShield"
+set "UPDATE_REPO=Aethyrion-ROBLOX/Aethyrion-Shield"
 set "UPDATE_BRANCH=main"
 set "UPDATE_VERSION_PATH=VERSION"
 
@@ -207,6 +208,7 @@ echo ================================================================
 echo   Aethyrion Shield v%LOCAL_VERSION% - Settings
 echo ================================================================
 echo.
+echo    P.  Protection profile ........... [%PROFILE%]   (basic/standard/strong/extreme)
 echo    1.  Variable renaming ............ [%RENAME_VARS%]
 echo    2.  Function renaming ............ [%RENAME_FUNCS%]
 echo    3.  String obfuscation ........... [%STR_OBF%]
@@ -237,6 +239,7 @@ echo.
 set "CHOICE="
 set /p CHOICE=Select an option:
 
+if /i "%CHOICE%"=="P"  (call :cycleprofile         & goto menu)
 if /i "%CHOICE%"=="1"  (call :toggle RENAME_VARS   & goto menu)
 if /i "%CHOICE%"=="2"  (call :toggle RENAME_FUNCS  & goto menu)
 if /i "%CHOICE%"=="3"  (call :toggle STR_OBF       & goto menu)
@@ -292,6 +295,14 @@ echo Not a valid option -- pick one from the list.
 pause
 goto menu
 
+:cycleprofile
+REM Cycle the protection profile through its four presets.
+if /i "%PROFILE%"=="standard" (set "PROFILE=strong"   & goto :eof)
+if /i "%PROFILE%"=="strong"   (set "PROFILE=extreme"  & goto :eof)
+if /i "%PROFILE%"=="extreme"  (set "PROFILE=basic"    & goto :eof)
+set "PROFILE=standard"
+goto :eof
+
 :toggle
 REM Flips the ON/OFF value of the variable named by %1 (e.g. "RENAME_VARS")
 set "VARNAME=%~1"
@@ -346,6 +357,7 @@ if defined INPUTFILE set "SAVE_LAST_FILE=%INPUTFILE%"
     echo set "QUIET=%QUIET%"
     echo set "JUNK=%JUNK%"
     echo set "DEADCODE=%DEADCODE%"
+    echo set "PROFILE=%PROFILE%"
     echo set "SEEDVAL=%SEEDVAL%"
     echo set "OUTPUTPATH=%OUTPUTPATH%"
     echo set "GITHUB_PUSH=%GITHUB_PUSH%"
@@ -387,9 +399,10 @@ set "GITHUB_CONFIG=github_config.json"
 set "GITHUB_DRYRUN=ON"
 set "GITHUB_NOTE="
 set "UPDATE_CHECK=ON"
-set "UPDATE_REPO=Fedxrxl/AethyrionShield"
+set "UPDATE_REPO=Aethyrion-ROBLOX/Aethyrion-Shield"
 set "UPDATE_BRANCH=main"
 set "UPDATE_VERSION_PATH=VERSION"
+set "PROFILE=standard"
 goto menu
 
 REM ---------------------------------------------------------------------
@@ -547,7 +560,8 @@ if /i "%GITHUB_PUSH%"=="ON" (
 REM ---------------------------------------------------------------------
 REM STEP 4: build the command line from the menu choices
 REM ---------------------------------------------------------------------
-set "FLAGS="
+if not defined PROFILE set "PROFILE=standard"
+set "FLAGS=--profile %PROFILE%"
 if /i "%RENAME_VARS%"=="OFF"  set "FLAGS=%FLAGS% --no-rename-vars"
 if /i "%RENAME_FUNCS%"=="OFF" set "FLAGS=%FLAGS% --no-rename-functions"
 if /i "%STR_OBF%"=="OFF"      set "FLAGS=%FLAGS% --no-strings"
@@ -561,7 +575,9 @@ if /i "%BANNER%"=="OFF"       set "FLAGS=%FLAGS% --no-banner"
 if /i "%ONE_LINE%"=="ON"      set "FLAGS=%FLAGS% --one-line"
 if /i "%LUAU%"=="ON"          set "FLAGS=%FLAGS% --luau"
 if /i "%QUIET%"=="ON"         set "FLAGS=%FLAGS% --quiet"
-set "FLAGS=%FLAGS% --junk %JUNK% --dead-code %DEADCODE%"
+REM Only pass explicit junk/dead counts under the 'standard' profile; the
+REM other profiles carry their own tuned counts, which --profile applies.
+if /i "%PROFILE%"=="standard" set "FLAGS=%FLAGS% --junk %JUNK% --dead-code %DEADCODE%"
 if not "%SEEDVAL%"=="" set "FLAGS=%FLAGS% --seed %SEEDVAL%"
 REM These two append literal quote characters around path-like values, so
 REM they deliberately do NOT use the quoted "set "VAR=..."" form (that

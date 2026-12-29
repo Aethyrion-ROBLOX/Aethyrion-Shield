@@ -68,9 +68,12 @@ python main.py MyGame.rbxlx -o MyGame_obf.rbxlx # a whole Roblox place/model
 |---|---|---|
 | `input` | *(required)* | `.lua` / `.luau` file, or a Roblox `.rbxlx` / `.rbxmx` place/model. |
 | `-o`, `--output PATH` | `./output/<name>_obf.lua` | Where to write the result. |
+| `--profile NAME` | `standard` | Preset strength: `basic`, `standard`, `strong`, `extreme` (see [Protection profiles](#protection-profiles)). Explicit flags below override the profile. |
 | `--no-rename-vars` | off | Don't rename local variables / parameters. |
 | `--no-rename-functions` | off | Don't rename functions defined in this file. |
-| `--no-strings` | off | Don't re-encode string literals. |
+| `--no-strings` | off | Don't touch string literals at all (keep them readable). |
+| `--string-mode MODE` | profile | `escape` = static `\ddd` re-encoding (no decoder); `encrypt` = **real runtime decryption** (XOR/additive, per-string keys, pooled, lazy) so plaintext never appears in the output. `strong`/`extreme` use `encrypt`. |
+| `--split-strings` | off | With `encrypt`, split some strings into runtime-concatenated encrypted chunks (implied by `extreme`). |
 | `--no-numbers` | off | Don't obfuscate numeric literals. |
 | `--no-tables` | off | Don't rewrite table/field access. |
 | `--rename-keys` | off *(opt-in)* | Also rename table keys it can prove are safe (never Instance properties). |
@@ -80,6 +83,7 @@ python main.py MyGame.rbxlx -o MyGame_obf.rbxlx # a whole Roblox place/model
 | `--no-closures` | off | Don't route file-level functions through a dispatch table. |
 | `--no-minify` | off | Keep line breaks and re-indent by nesting (readable, not compact). |
 | `--no-banner` | off | Don't add the protection banner comment. |
+| `--watermark TEXT` | off | Embed a benign build fingerprint + custom watermark as a comment (no network, no runtime effect, no tamper traps). |
 | `--one-line` | off | Flatten the whole output to one physical line (implies string encryption). |
 | `--luau` | off | Parse Luau syntax (`+=`/`continue`, string interpolation, type annotations, `::` casts, if-expressions). Types are stripped; interpolation & if-expressions are rewritten to plain Lua. |
 | `--seed N` | random | Fix the RNG seed for reproducible output. |
@@ -93,6 +97,35 @@ python main.py MyGame.rbxlx -o MyGame_obf.rbxlx # a whole Roblox place/model
 **Exit codes:** `0` success · `1` aborted (bad input, config, or push error) · `2` a
 Roblox run finished but one or more embedded scripts could not be obfuscated (the
 affected scripts are written **unchanged** and listed as `[FAILED]`).
+
+---
+
+## Protection profiles
+
+Pick a strength with `--profile` instead of juggling flags. Any explicit flag
+overrides the profile's choice for that one setting.
+
+| Profile | Strings | Structure (flatten/closures/junk/dead) | Notes |
+|---|---|---|---|
+| `basic` | static escape | none | Rename + encode + numbers only. Smallest, fastest, lowest runtime overhead. A deterrent, not a wall. |
+| `standard` *(default)* | static escape | full | The long-standing defaults: tables, junk (4), dead code (2), flattening, closures. |
+| `strong` | **runtime encryption** | full, heavier (junk 6 / dead 3) | Strings no longer appear in the file; decoded lazily at runtime (pure Lua / Luau). |
+| `extreme` | **runtime encryption + splitting** | heaviest (junk 10 / dead 4), one-line | Biggest and slowest to load. Deliberately **not** the default. |
+
+```bash
+python main.py game.luau --luau --profile strong      # real string encryption
+python main.py game.luau --luau --profile extreme      # maximum, one-line
+python main.py game.luau --luau --profile strong --no-flatten   # profile + override
+```
+
+**Encoding vs encryption.** `escape` mode (used by `basic`/`standard`) only
+rewrites strings as `\ddd` byte escapes — no decoder, and anyone can read a
+byte back by hand; it just removes readable text. `encrypt` mode
+(`strong`/`extreme`, or `--string-mode encrypt`) is real runtime decryption:
+the plaintext is gone from the file and reconstructed at runtime by an
+injected pure-Lua decoder (XOR/additive, per-string random keys, pooled,
+decoded lazily and cached). Neither is a substitute for server-side secrecy —
+see [Notes & limitations](#notes--limitations).
 
 ---
 
@@ -153,8 +186,54 @@ checks still run.
 
 - Obfuscation protects against casual reading and copying; it is **not** encryption.
   Any client-side code can, with enough effort, still be reverse engineered.
+- **String encryption hides strings from a static read, not from a determined
+  attacker.** The per-string key ships in the output right next to its
+  ciphertext and the decoder is plain Lua — it has to be, since the script must
+  decode itself at runtime with no server. Anything that must stay *secret*
+  (real keys, tokens, server logic) belongs on the server, not in client code.
+- The `--watermark` text is a **plain, readable comment** for build
+  identification. It is not encrypted or hidden.
 - Don't rely on renaming for names that must stay externally reachable (a
   `ModuleScript`'s returned table keys are preserved; names reached via
   `getfenv`/`_G`/strings are not something any renamer can track).
 - The Windows `starter.bat` is audited by inspection; it is not executed by the
   automated test suite (which is cross-platform Python).
+
+---
+
+## Intentionally unimplemented / out of scope
+
+These are deliberate decisions, documented so nothing is implied that isn't
+there. None is a bug; each is a scope/risk choice.
+
+- **Numeric constant pooling** — *evaluated, feasible, not shipped.* Storing a
+  number's verbatim literal in a pool table and referencing it by index is
+  value-, precision- and subtype-exact (verified across Lua 5.1/5.3/5.5 and
+  Luau). It is deferred because it only relocates constants rather than hiding
+  them, and would add a second preamble-injecting pass to the verified set for
+  little protection gain.
+- **Decoder-body scrambling** — the string decoder's *names* are randomised, but
+  its body is not itself control-flow-obfuscated. (The unused `obfuscate_decoder`
+  flag was removed rather than left as a false promise.)
+- **Full function virtualization** — not implemented. `--no-closures`' dispatch
+  table is a partial, safe form of function indirection; compiling bodies to a
+  custom bytecode VM is out of scope (large, high runtime cost, high risk).
+- **Rich opaque predicates** — the dead-code pass uses simple constant always-
+  false guards (a basic opaque-predicate form); input-dependent-looking but
+  provably-constant predicates are not implemented.
+- **AST/IR pipeline** — the obfuscator is token-based by design; a full
+  AST/IR rewrite is deliberately not attempted (it would risk the whole
+  verified transform set for no behavioural gain).
+- **Destructive anti-tamper / integrity traps** — not implemented. Only the
+  benign, readable watermark/fingerprint is provided; nothing self-modifies,
+  phones home, or breaks execution on "tamper".
+
+## Runtime vs structural testing, and Luau
+
+The suite distinguishes two kinds of check and labels them in its output:
+**runtime** checks actually execute the original and obfuscated code in a VM and
+compare results; **structural** checks statically validate the output when no VM
+is available. Lua 5.5 runs via `lupa`. **Luau compatibility is only reported as
+verified when an actual Luau runtime executed the generated scripts** — point
+the suite at one with `AETHYRION_LUAU=/path/to/luau` or `luau` on `PATH`. With
+no Luau binary, Luau checks are reported **skipped, never passed**.

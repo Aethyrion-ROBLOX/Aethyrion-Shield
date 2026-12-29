@@ -101,7 +101,7 @@ version.
 ### To turn it on for your public repo
 1. Put a `VERSION` file in the repo (it's already in this package).
 2. In the launcher press **20** and enter your repo as `owner/repo` (e.g.
-   `Fedxrxl/Aethyrion-Shield`), or set `UPDATE_REPO` in `aethyrion_settings.bat`.
+   `Aethyrion-ROBLOX/Aethyrion-Shield`), or set `UPDATE_REPO` in `aethyrion_settings.bat`.
 3. Each release: bump the `VERSION` file and commit it. Older copies will see
    "UPDATE AVAILABLE" on next launch.
 
@@ -287,3 +287,180 @@ VM, 0 failed.
    `LAST_INPUT_FILE=G:\Aeth\24_58_Plants.luau`; it is now blank. GitHub publishing
    defaults remain safe (`GITHUB_PUSH=OFF`, `GITHUB_DRYRUN=ON`), and a user's own saved
    settings still override the template on launch.
+
+---
+
+# Engineering audit — sixth pass (Windows import failure)
+
+**Startup ImportError on Windows** (`main.py`):
+`ImportError: cannot import name 'obfuscate' from 'utils' (unknown location)`.
+`main.py` did `from utils import ...` relying on Python implicitly putting the script's
+own directory on `sys.path`. On a machine where a DIFFERENT `utils` is already on the
+path (a very common package name) -- or whenever the script directory isn't auto-added
+(Python's `-P`/safe-path mode, some launchers) -- that other `utils` (a namespace
+package with no `obfuscate`) shadowed the local one, giving the "(unknown location)"
+error. Fixed by inserting `main.py`'s own directory at the FRONT of `sys.path` before the
+`utils` imports, so the local package always wins. (`check_version.py` already did this;
+verified it stays robust too.) The exact error was reproduced and confirmed fixed, and a
+subprocess regression test now runs `main.py`/`check_version.py` with a conflicting
+`utils` on `PYTHONPATH` under `-P`.
+
+---
+
+# Engineering audit — seventh pass (version shown as v0.0.0)
+
+**Update check reported `v0.0.0`** (`check_version.py`). The displayed version came from
+`from utils import VERSION`, with a `0.0.0` fallback if that import failed. When the local
+`utils` package was shadowed (the same conflicting-`utils` situation as the startup
+import bug), the fallback kicked in and showed `v0.0.0` even though the `VERSION` file
+correctly says `2.0.0`. Fixed by reading the version **directly from the `VERSION` file**
+next to the script (the single source of truth the banner and launcher already use),
+independent of importing `utils`; the import is only a secondary fallback, and the final
+fallback is `2.0.0`, never `0.0.0`. `pipeline._load_version` was also made BOM-tolerant
+(`utf-8-sig`). The import-robustness regression test now also asserts `check_version`
+prints the real version (and never `v0.0.0`) even when `utils` is shadowed.
+
+---
+
+# Engineering upgrade — eighth pass (complete feature + hardening pass)
+
+A large feature/audit pass against the full upgrade spec. Every change is
+runtime-verified; for the first time this includes a **real Luau runtime**
+(not just Lua 5.5), so Luau compatibility is proven, not assumed.
+
+## New: runtime string ENCRYPTION (`utils/string_crypt.py`)
+Previously "string obfuscation" was only static `\ddd` decimal re-encoding
+(no decoder; reversible by eye). Added a real runtime decoder:
+- XOR **and** additive strategies, chosen per string; per-string random
+  keys (1-8 bytes, repeating keystream); one shared pooled decoder.
+- **Lazy + memoised**: each string is decoded on first use and cached, so
+  repeated use never re-decodes; empty strings handled explicitly.
+- Byte-exact for arbitrary bytes, embedded NULs, escapes and UTF-8.
+- Pure Lua: uses Luau `bit32.bxor` when present, else a portable
+  arithmetic XOR, so the SAME output runs on Lua 5.1-5.5 and Luau. No
+  native `~` operator (Luau lacks it); no Python/DLL/native dependency.
+- Optional runtime string **splitting** (concatenated encrypted chunks).
+- Value-preserving, so it is safe even on Roblox API-name strings
+  (`game:GetService(DEC(i))` passes the identical "Players").
+Enabled via `--string-mode encrypt` (profiles `strong`/`extreme`).
+Old `escape` mode is unchanged and remains the default.
+
+## New: protection profiles (`utils/profiles.py`)
+`--profile {basic,standard,strong,extreme}`. `standard` reproduces the
+historical defaults exactly; `basic` is light (rename+encode only);
+`strong` adds real string encryption + heavier junk; `extreme` adds
+splitting + one-line + heaviest junk. Extreme is NOT the default. Explicit
+flags always override the profile.
+
+## Extended number protection (`utils/mathematics.py`)
+Hexadecimal **integer** literals (colours, bit masks) are now obfuscated
+as integers (value- and subtype-exact). Floats, scientific notation and
+hex floats remain untouched (precision/subtype safety). The value cap is
+kept below 2^53 so every intermediate is exact even under Luau doubles.
+
+## New: optional watermark / build fingerprint
+`--watermark TEXT` embeds a benign, deterministic build fingerprint +
+custom watermark as a comment constant. No network, no destructive tamper
+"response" (deliberately omitted to avoid false positives), no runtime
+side effects. Injection-safe (`]` stripped so the comment can't be closed
+early).
+
+## Minifier repair (pre-existing one-line + Luau defects)
+`--one-line` output was invalid under Luau because it emitted **empty
+statements** (Lua 5.2+ tolerates them; Luau rejects them):
+1. a leading `;` right after the banner comment (`--[[..]];local`);
+2. a `;` right after a block opener (`then;`, `do;`, `else;`) or a
+   function header `)`.
+Fixed at the source: one-line now emits a `;` separator ONLY where needed
+to break Lua's prefix-expression ambiguity (before `(`/`[`); elsewhere a
+space suffices. Valid on Lua 5.1-5.5 AND Luau; semantics unchanged.
+
+## Tests
+- Wired a **real Luau runtime** into the suite (via `AETHYRION_LUAU` or
+  `luau` on PATH); genuine Luau runtime-equivalence across a curated
+  matrix of samples x profiles. Honest count: with Luau present, 8390
+  passed / 0 failed / 4 skipped (goto/label samples, unsupported in Luau,
+  still fully covered by Lua 5.5). Without a Luau binary those ~244 checks
+  are reported SKIPPED, never passed.
+- New phases: string-encryption edge cases (empty/unicode/escapes/quotes/
+  all-bytes/key-as-string), hex-number obfuscation, every profile,
+  one-line/Luau regressions, and a >=120-seed determinism + polymorphism +
+  equivalence matrix.
+- Existing suite and the 2394-case adversarial harness still pass.
+
+## Deliberately deferred (honest scope)
+- A full AST/IR migration (spec section 10) was NOT done: the spec says to
+  migrate incrementally and not rewrite blindly, and a token->AST rewrite
+  would risk the whole verified pipeline. The token pipeline is retained.
+- Destructive anti-tamper / integrity traps were intentionally NOT added
+  (they risk false positives in normal Roblox execution and are dual-use);
+  only the benign watermark/fingerprint is provided.
+
+---
+
+# Follow-up audit — ninth pass (findings #1-#7)
+
+A focused follow-up audit. No working transformation was rewritten.
+
+1. **Unused `obfuscate_decoder` removed.** The `StringCrypt` constructor
+   carried an `obfuscate_decoder` flag that nothing set or read (no option
+   field, no CLI flag, no wiring). Removed. Decoder identifiers are already
+   randomised by the shared NameGenerator; richer decoder-body scrambling
+   is intentionally not implemented (documented below). Regression:
+   `phase_decoder_option_removed` (construction with the old arg now
+   raises; normal construction still encrypts).
+
+2. **`--watermark` description corrected.** The CLI help and an
+   `ObfuscateOptions` comment claimed the watermark is "an encrypted
+   constant". It is not: it is a PLAIN, readable Lua comment for build
+   identification. Both texts now say so plainly. Regression:
+   `phase_watermark` asserts the text appears as readable plaintext, is
+   injection-safe (`]` stripped), deterministic in the seed, off by
+   default, and behaviour-preserving (Lua 5.5 + Luau).
+
+3. **String-encryption review.** No correctness defect found. The decoder
+   has two paths -- Luau `bit32.bxor` and a pure-arithmetic XOR fallback
+   -- and BOTH were proven byte-exact by executing generated output across
+   Lua 5.1, 5.2, 5.3, 5.4, 5.5 AND real Luau over an adversarial corpus
+   (empty, all 256 byte values, UTF-8, quotes/newlines, embedded NULs,
+   `]]`). 5.1/5.3/5.4/5.5 (no bit32) exercise the arithmetic path; 5.2 and
+   Luau exercise the bit32 path. Regression: `phase_crypt_arith_path`
+   pins the arithmetic path under Lua 5.1 in-suite. Inherent limitations
+   (NOT bugs) are now documented: the per-string key ships in the pool
+   beside its ciphertext and the decoder is plaintext -- unavoidable for
+   any client-side, server-less decode. This is obfuscation, not secret-
+   keeping; anything that must stay secret belongs server-side.
+
+4. **Numeric constant pooling -- evaluated, safe-if-verbatim, deferred.**
+   A pool `local K={<verbatim literals>}` with each number replaced by
+   `K[i]` is value-, precision- AND subtype-exact, PROVIDED the original
+   lexeme is stored verbatim (parsed once by Lua) rather than recomputed.
+   Verified empirically across Lua 5.1/5.3/5.5 and Luau, including
+   `math.type` subtype preservation (integer stays integer, float stays
+   float). It is therefore SAFE to implement. It is deferred this pass
+   (not wired into the pipeline) to avoid adding a second preamble-
+   injecting pass to the verified set without a strong protection benefit
+   -- pooling only relocates constants, it does not hide them. Documented
+   as feasible-but-unimplemented.
+
+5. **Opaque predicates & function virtualization -- investigated.**
+   - Opaque predicates: a BASIC form already exists -- `dead_code.py`'s
+     always-false guards (`(3*3)==10`, `type(1)=="string"`, ...) gate the
+     injected dead branches; all are constant-false in both Lua and Luau.
+     Richer opaque predicates (expressions that look input-dependent but
+     are provably constant) are feasible but deferred -- documented.
+   - Function virtualization: a PARTIAL form already exists --
+     `closures.py` routes file-level functions through a shared dispatch
+     table. Full virtualization (compiling bodies to bytecode run by an
+     injected interpreter) is a large, high-risk feature and is
+     intentionally NOT implemented -- documented.
+
+6. **Intentionally-unimplemented features are now documented** in README
+   ("Intentionally unimplemented / out of scope") and here.
+
+7. **Regression tests added for every change** (see items 1-3). Full suite
+   with a real Luau runtime: 8401 passed / 0 failed / 4 skipped (goto/
+   label samples, unsupported in Luau, still covered by Lua 5.5). Without
+   a Luau binary the Luau checks report SKIPPED, never passed. Runtime
+   (VM-executed) vs structural (static) checks are labelled distinctly in
+   the runner output.

@@ -38,6 +38,7 @@ from .lexer import tokenize, Token
 from .namegen import NameGenerator
 from . import renamer
 from . import strings as strings_mod
+from . import string_crypt
 from . import mathematics
 from . import tables as tables_mod
 from . import junk as junk_mod
@@ -57,7 +58,7 @@ def _load_version() -> str:
     import os
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VERSION")
     try:
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(path, "r", encoding="utf-8-sig") as fh:
             v = fh.read().strip().splitlines()[0].strip() if fh else ""
         return v or "2.0.0"
     except OSError:
@@ -85,6 +86,18 @@ class ObfuscateOptions:
     luau: bool = False
     rename_table_keys: bool = False
     seed: Optional[int] = None
+    # String handling: "escape" = static decimal-escape re-encoding (no
+    # decoder, the long-standing default); "encrypt" = real runtime
+    # XOR/additive decryption via an injected pure-Lua decoder
+    # (utils/string_crypt.py). Backwards-compatible default is "escape".
+    string_mode: str = "escape"
+    # Extreme-only knobs (safe no-ops unless string_mode == "encrypt").
+    split_strings: bool = False
+    # Optional, benign, off by default: embed a build fingerprint / custom
+    # watermark as a PLAIN (unencrypted, readable) Lua comment. It is a
+    # build-identification marker, not a hidden/encrypted value. Never
+    # networked or destructive.
+    watermark: Optional[str] = None
 
 
 @dataclass
@@ -93,6 +106,8 @@ class ObfuscateReport:
     variables_renamed: dict = field(default_factory=dict)
     functions_renamed: dict = field(default_factory=dict)
     strings_encrypted: int = 0
+    strings_mode: str = "escape"
+    watermark_embedded: bool = False
     numbers_obfuscated: int = 0
     table_keys_obfuscated: int = 0
     table_keys_renamed: int = 0
@@ -181,11 +196,24 @@ def obfuscate(source: str, opts: ObfuscateOptions) -> "tuple[str, ObfuscateRepor
     else:
         report.add("[2b/9] Table-key renaming disabled (opt in with --rename-keys)")
 
+    string_preamble = ""
     if opts.encode_strings:
-        report.add("[3/9] Rewriting string literals as decimal escapes...")
-        n = strings_mod.encrypt_strings(tokens)
-        report.strings_encrypted = n
-        report.add(f"      -> {n} string literal(s) rewritten (no decoder needed)")
+        if opts.string_mode == "encrypt":
+            report.add("[3/9] Encrypting string literals (runtime decoder)...")
+            sc = string_crypt.StringCrypt(rng, namegen, allow_split=opts.split_strings)
+            n = sc.transform(tokens)
+            string_preamble = sc.preamble()
+            report.strings_encrypted = n
+            report.strings_mode = "encrypt"
+            report.add(f"      -> {n} string literal(s) encrypted into a pooled runtime "
+                        f"decoder (XOR/additive, per-string random keys, lazy + cached); "
+                        f"plaintext no longer present in the output")
+        else:
+            report.add("[3/9] Rewriting string literals as decimal escapes...")
+            n = strings_mod.encrypt_strings(tokens)
+            report.strings_encrypted = n
+            report.strings_mode = "escape"
+            report.add(f"      -> {n} string literal(s) rewritten (no decoder needed)")
     else:
         report.add("[3/9] String encryption disabled")
 
@@ -243,11 +271,47 @@ def obfuscate(source: str, opts: ObfuscateOptions) -> "tuple[str, ObfuscateRepor
     else:
         report.add("[8/9] Closure obfuscation disabled")
 
+    # Optional, benign watermark / build fingerprint (off unless requested).
+    # It is a plain comment: zero runtime effect, no network, no tamper
+    # "response" (a destructive or false-positive-prone integrity trap is
+    # deliberately NOT emitted). The fingerprint is deterministic in the
+    # seed, so a fixed seed still yields byte-identical output.
+    watermark_comment = ""
+    if opts.watermark is not None:
+        import hashlib
+        text = opts.watermark.replace("]", "").replace("\n", " ").strip()
+        fp = hashlib.sha256(
+            f"{VERSION}|{opts.seed}|{opts.watermark}".encode("utf-8")
+        ).hexdigest()[:12]
+        watermark_comment = f"--[[ Aethyrion Shield build:{fp}"
+        if text:
+            watermark_comment += f" wm:{text}"
+        watermark_comment += " ]]"
+        report.watermark_embedded = True
+        report.add(f"[wm]  watermark/build-fingerprint embedded (build:{fp})")
+
     header_tokens: List[Token] = []
+    if watermark_comment:
+        header_tokens.append(Token("RAW", watermark_comment))
+        header_tokens.append(Token("SPACE" if opts.one_line else "NEWLINE",
+                                    " " if opts.one_line else "\n"))
     if opts.banner:
         banner_text = BANNER.rstrip("\n") if opts.one_line else BANNER
         header_tokens.append(Token("RAW", banner_text))
         if opts.one_line:
+            # The banner is a `--[[ ]]` comment, i.e. not a statement, so a
+            # statement separator after it would be a *leading* empty
+            # statement (`--[[...]];local x`). Lua 5.x tolerates it, Luau
+            # does not -- so separate with a SPACE, never a `;`.
+            header_tokens.append(Token("SPACE", " "))
+    if string_preamble:
+        # The decoder must be defined before any DEC(i) call executes, so
+        # it goes at the very top (just after the banner). It contains no
+        # `--` line comments, so collapsing its newlines to spaces for
+        # --one-line is safe (statements stay space-separated and valid).
+        pre = string_preamble.replace("\n", " ") if opts.one_line else string_preamble
+        header_tokens.append(Token("RAW", pre))
+        if not opts.one_line:
             header_tokens.append(Token("NEWLINE", "\n"))
     report.add("[9/9] Rendering final output...")
     final_tokens = header_tokens + tokens

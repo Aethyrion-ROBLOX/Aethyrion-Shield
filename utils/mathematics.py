@@ -24,6 +24,10 @@ from typing import List
 from .lexer import Token
 
 _INT_RE = re.compile(r"^[0-9]+$")
+# Hexadecimal *integer* literal (no `.` and no `p`/`P` binary exponent, so
+# never a hex float). Common in Roblox code: colour masks, bit flags,
+# Color3.fromRGB args, etc. These obfuscate safely as integers.
+_HEX_INT_RE = re.compile(r"^0[xX][0-9a-fA-F]+$")
 
 
 def _render(v: int) -> str:
@@ -66,16 +70,33 @@ def _expr_for(n: int, rng: random.Random, depth: int = 1) -> str:
 def obfuscate_numbers(tokens: List[Token], rng: random.Random,
                        max_value: int = 10 ** 12) -> int:
     """Mutates eligible NUMBER tokens in place into RAW arithmetic
-    expressions. Returns the count of literals touched."""
+    expressions. Returns the count of literals touched.
+
+    Handles plain decimal integers AND hexadecimal integers (the latter
+    decoded to their value, then obfuscated as an integer -- the result
+    has the identical value and, in Lua 5.3+, the identical integer
+    subtype, since only +/-/* over integers are used).
+
+    Floats, scientific notation and hex floats are deliberately left
+    untouched: perturbing them risks changing a value's precision or its
+    int/float subtype, which can matter to `string.format`, bitwise ops,
+    and equality. `max_value` is kept well below 2^53 so that every
+    intermediate (`n + k`, `n - split`) is represented EXACTLY even under
+    Luau, where all numbers are IEEE doubles -- obfuscating a larger
+    integer could silently lose precision there."""
     count = 0
     for t in tokens:
         if t.type != "NUMBER":
             continue
-        if not _INT_RE.match(t.value):
-            continue  # skip hex / float / scientific-notation literals
-        n = int(t.value)
+        v = t.value
+        if _INT_RE.match(v):
+            n = int(v)
+        elif _HEX_INT_RE.match(v):
+            n = int(v, 16)
+        else:
+            continue  # float / scientific / hex-float -> leave alone
         if n > max_value:
-            continue  # avoid overflow-adjacent silliness on huge literals
+            continue  # keep every intermediate exact (see docstring)
         t.value = _expr_for(n, rng)
         t.type = "RAW"
         count += 1
