@@ -1,38 +1,74 @@
 ---
 name: Bug report
-about: Create a report to help us improve
-title: ''
-labels: ''
+about: Report incorrect obfuscation, a crash, or broken output
+title: "[Bug] "
+labels: bug
 assignees: ''
 
 ---
 
-**Describe the bug**
-A clear and concise description of what the bug is.
+<!--
+Thanks for the report! Aethyrion Shield's job is to rewrite code WITHOUT
+changing what it does, so the single most useful thing you can give us is a
+small input that reproduces the problem. A minimal snippet usually becomes the
+regression test for the fix.
 
-**To Reproduce**
-Steps to reproduce the behavior:
-1. Go to '...'
-2. Click on '....'
-3. Scroll down to '....'
-4. See error
+Please do NOT paste an entire game here. Trim it to the smallest script that
+still shows the bug.
+
+Security issue (token leak, etc.)? Do not file it here — see SECURITY.md.
+-->
+
+**Describe the bug**
+A clear, concise description of what's wrong (wrong output, a crash, a file that
+won't load in Studio, etc.).
+
+**Minimal input**
+The smallest `.lua` / `.luau` / `.rbxlx` snippet that reproduces it:
+
+```lua
+-- paste the minimal input here
+```
+
+**Command / options used**
+The exact command, including profile, flags and seed (a fixed `--seed` makes it
+reproducible for us):
+
+```bash
+python main.py input.lua --luau --profile strong --seed 123
+```
 
 **Expected behavior**
-A clear and concise description of what you expected to happen.
+What the code should do.
 
-**Screenshots**
-If applicable, add screenshots to help explain your problem.
+**Actual behavior**
+What actually happens — wrong result, error, or a script that errors/behaves
+differently after obfuscation.
 
-**Desktop (please complete the following information):**
- - OS: [e.g. iOS]
- - Browser [e.g. chrome, safari]
- - Version [e.g. 22]
+**Where it happens (which runtime)**
+- [ ] Roblox Studio / Luau
+- [ ] Lua 5.x standalone (which version? ____)
+- [ ] The tool itself crashes during obfuscation (Python error)
 
-**Smartphone (please complete the following information):**
- - Device: [e.g. iPhone6]
- - OS: [e.g. iOS8.1]
- - Browser [e.g. stock browser, safari]
- - Version [e.g. 22]
+**Error output / traceback**
+If there's a Python traceback or a Luau/Lua runtime error, paste it verbatim:
+
+```
+-- paste error output here
+```
+
+**Does it still happen if you simplify?** (optional, but speeds up triage)
+- [ ] Reproduces with `--profile basic`
+- [ ] Reproduces with structural passes off (`--no-flatten --no-closures --junk 0 --dead-code 0`)
+- [ ] Reproduces with string encryption off (`--string-mode escape`)
+- [ ] Only happens with a specific option: ____
+
+**Environment**
+- Aethyrion Shield version: <!-- the VERSION file / launcher banner, e.g. 2.1.1 -->
+- Python version: <!-- python --version -->
+- OS: <!-- e.g. Windows 11, macOS 14, Ubuntu 24.04 -->
+- Running via: <!-- starter.bat / direct `python main.py` / other -->
 
 **Additional context**
-Add any other context about the problem here.
+Anything else — screenshots of the Studio error, when it started, a link to a
+larger repro, etc.
