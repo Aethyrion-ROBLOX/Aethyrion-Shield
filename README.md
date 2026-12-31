@@ -15,7 +15,7 @@
     <img src="https://img.shields.io/badge/discord-server-5865F2?logo=discord&logoColor=white" alt="Official DISCORD">
   </a>
   <a href="https://aethyrion.xyz">
-    <img src="https://img.shields.io/badge/808080?logo=googlechrome&logoColor=white" alt="Official Website">
+    <img src="https://img.shields.io/badge/aethyrion.xyz-808080?logo=googlechrome&logoColor=white"" alt="Official Website">
 </a>
 </p>
 ---
